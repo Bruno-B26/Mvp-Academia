@@ -1,0 +1,19 @@
+{
+  "crons": [
+    {
+      "path": "/api/cron/sync",
+      "schedule": "0 * * * *",
+      "comment": "Sincronização com sistemas de gestão — a cada hora"
+    },
+    {
+      "path": "/api/cron/risk-engine",
+      "schedule": "0 6 * * *",
+      "comment": "Motor de risco — todo dia às 06h (horário UTC = 03h BRT)"
+    },
+    {
+      "path": "/api/cron/automations",
+      "schedule": "*/15 * * * *",
+      "comment": "Processa fila de automações pendentes — a cada 15 minutos"
+    }
+  ]
+}

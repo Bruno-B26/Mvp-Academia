@@ -1,0 +1,347 @@
+// GymRetention — Schema Prisma MVP
+// Banco: PostgreSQL (Supabase)
+// Gerado em: Abril 2025
+//
+// Entidades:
+//   Tenant           → Academia (cliente do produto)
+//   User             → Usuário com acesso ao painel
+//   Member           → Aluno da academia
+//   Checkin          → Registro de presença
+//   Payment          → Parcela / mensalidade
+//   ContactEvent     → Registro de cada contato realizado
+//   MessageTemplate  → Templates de mensagem por gatilho
+//   RiskRule         → Regras configuráveis de classificação de risco
+//   Automation       → Automações de contato por gatilho
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL") // Necessário para Supabase (connection pooling)
+}
+
+// ─────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────
+
+enum Connector {
+  nextfit
+  tecnofit
+  evo
+  pacto
+  sca
+  csv
+}
+
+enum MemberStatus {
+  active
+  inactive
+  cancelled
+  blocked
+}
+
+enum RiskScore {
+  healthy
+  attention
+  high_risk
+}
+
+enum PaymentStatus {
+  pending
+  paid
+  overdue
+  cancelled
+}
+
+enum CheckinSource {
+  catraca
+  app
+  manual
+}
+
+enum TriggerType {
+  absence_7d
+  absence_14d
+  overdue_3d
+  overdue_10d
+  birthday
+  one_month_milestone
+  manual
+}
+
+enum ContactChannel {
+  whatsapp
+  human_call
+}
+
+enum ContactStatus {
+  sent
+  delivered
+  read
+  replied
+  failed
+}
+
+enum ContactOutcome {
+  retained
+  cancelled
+  no_response
+  escalated
+  pending
+}
+
+enum ContactActor {
+  system
+  staff
+}
+
+enum AutomationAction {
+  send_message    // Envia mensagem automática via WhatsApp
+  notify_staff    // Notifica atendente no painel
+}
+
+enum UserRole {
+  admin    // Dono / gestor da academia
+  staff    // Atendente / recepcionista
+}
+
+// ─────────────────────────────────────────────
+// TENANT — Academia (cliente do produto)
+// ─────────────────────────────────────────────
+
+model Tenant {
+  id                   String     @id @default(cuid())
+  name                 String
+  slug                 String     @unique          // usado na URL: gymretention.com/[slug]
+  timezone             String     @default("America/Sao_Paulo")
+  whatsappSenderId     String?                     // Número WhatsApp Business vinculado
+  activeConnector      Connector? 
+  connectorCredentials Json?                       // API keys criptografadas (nunca expor)
+  lastSyncAt           DateTime?
+  syncFrequencyMinutes Int        @default(60)     // Frequência do polling em minutos
+  active               Boolean    @default(true)
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  // Relações
+  users             User[]
+  members           Member[]
+  messageTemplates  MessageTemplate[]
+  riskRules         RiskRule[]
+  automations       Automation[]
+
+  @@map("tenants")
+}
+
+// ─────────────────────────────────────────────
+// USER — Usuário com acesso ao painel
+// ─────────────────────────────────────────────
+
+model User {
+  id        String   @id @default(cuid())
+  tenantId  String
+  name      String
+  email     String
+  password  String                               // Hash bcrypt
+  role      UserRole @default(staff)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relações
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contactEvents ContactEvent[] // Contatos realizados manualmente por este usuário
+
+  @@unique([tenantId, email])
+  @@map("users")
+}
+
+// ─────────────────────────────────────────────
+// MEMBER — Aluno da academia
+// ─────────────────────────────────────────────
+
+model Member {
+  id          String       @id @default(cuid())
+  tenantId    String
+  externalId  String                              // ID do aluno no sistema externo (idempotência)
+  name        String
+  phone       String                              // Formato E.164: +5549999999999
+  email       String?
+  birthdate   DateTime?
+  planName    String?
+  startedAt   DateTime?
+  status      MemberStatus @default(active)
+  optOut      Boolean      @default(false)        // true = suspende contatos automáticos
+
+  // Risk score — calculado pelo motor de risco diariamente
+  riskScore      RiskScore @default(healthy)
+  riskUpdatedAt  DateTime?
+  daysAbsent     Int       @default(0)            // Cache: dias desde último check-in
+  avgFrequency   Float     @default(0)            // Cache: visitas/semana (média 60 dias)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relações
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  checkins      Checkin[]
+  payments      Payment[]
+  contactEvents ContactEvent[]
+
+  @@unique([tenantId, externalId])               // Garante idempotência na sincronização
+  @@index([tenantId, riskScore])                 // Queries do motor de risco
+  @@index([tenantId, status])
+  @@map("members")
+}
+
+// ─────────────────────────────────────────────
+// CHECKIN — Registro de presença
+// ─────────────────────────────────────────────
+
+model Checkin {
+  id           String        @id @default(cuid())
+  memberId     String
+  tenantId     String
+  checkedInAt  DateTime                           // Data/hora do acesso
+  source       CheckinSource @default(catraca)
+  externalId   String?                            // ID do check-in no sistema externo
+  createdAt    DateTime      @default(now())
+
+  // Relações
+  member Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, externalId])               // Evita duplicatas na sincronização
+  @@index([memberId, checkedInAt])               // Queries de frequência
+  @@index([tenantId, checkedInAt])
+  @@map("checkins")
+}
+
+// ─────────────────────────────────────────────
+// PAYMENT — Parcela / mensalidade
+// ─────────────────────────────────────────────
+
+model Payment {
+  id          String        @id @default(cuid())
+  memberId    String
+  externalId  String?                             // ID no sistema externo
+  dueDate     DateTime
+  amount      Decimal       @db.Decimal(10, 2)
+  status      PaymentStatus @default(pending)
+  paidAt      DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  // Calculado em runtime: daysOverdue = hoje - dueDate (se status = overdue)
+
+  // Relações
+  member Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, externalId])
+  @@index([memberId, dueDate])
+  @@index([status, dueDate])                     // Query de inadimplentes
+  @@map("payments")
+}
+
+// ─────────────────────────────────────────────
+// MESSAGE TEMPLATE — Templates de mensagem
+// ─────────────────────────────────────────────
+
+model MessageTemplate {
+  id          String      @id @default(cuid())
+  tenantId    String?                             // null = template padrão global
+  triggerType TriggerType
+  name        String
+  body        String      @db.Text               // Variáveis: {{nome}}, {{dias}}, {{plano}}
+  active      Boolean     @default(true)
+  isDefault   Boolean     @default(false)        // true = template padrão do sistema
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  // Relações
+  tenant        Tenant?        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contactEvents ContactEvent[]
+
+  @@map("message_templates")
+}
+
+// ─────────────────────────────────────────────
+// CONTACT EVENT — Registro de contato realizado
+// ─────────────────────────────────────────────
+
+model ContactEvent {
+  id          String         @id @default(cuid())
+  memberId    String
+  userId      String?                             // Preenchido quando actor = staff
+  templateId  String?
+  triggerType TriggerType
+  channel     ContactChannel @default(whatsapp)
+  status      ContactStatus  @default(sent)
+  outcome     ContactOutcome @default(pending)
+  actor       ContactActor   @default(system)
+  sentAt      DateTime       @default(now())
+  resolvedAt  DateTime?                           // Quando outcome foi definido
+  notes       String?        @db.Text            // Anotações do atendente
+
+  // Relações
+  member   Member           @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  user     User?            @relation(fields: [userId], references: [id])
+  template MessageTemplate? @relation(fields: [templateId], references: [id])
+
+  @@index([memberId, sentAt])
+  @@index([outcome, sentAt])                     // Dashboard de resultados
+  @@map("contact_events")
+}
+
+// ─────────────────────────────────────────────
+// RISK RULE — Regras configuráveis de risco
+// ─────────────────────────────────────────────
+
+model RiskRule {
+  id          String    @id @default(cuid())
+  tenantId    String
+  name        String
+  description String?
+  resultScore RiskScore                           // Qual score esta regra atribui
+  active      Boolean   @default(true)
+  priority    Int       @default(0)              // Regras mais específicas têm prioridade maior
+  conditions  Json                               // Array de condições (field, operator, value)
+  // Exemplo de conditions:
+  // [
+  //   { "field": "daysAbsent", "operator": "gte", "value": 14 },
+  //   { "field": "paymentDaysOverdue", "operator": "gte", "value": 4 }
+  // ]
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // Relações
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, active])
+  @@map("risk_rules")
+}
+
+// ─────────────────────────────────────────────
+// AUTOMATION — Automações de contato
+// ─────────────────────────────────────────────
+
+model Automation {
+  id              String           @id @default(cuid())
+  tenantId        String
+  name            String
+  triggerType     TriggerType
+  action          AutomationAction
+  delayMinutes    Int              @default(0)    // 0 = imediato; 1440 = 24h
+  templateId      String?                         // Usado quando action = send_message
+  active          Boolean          @default(true)
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  // Relações
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, active])
+  @@map("automations")
+}
